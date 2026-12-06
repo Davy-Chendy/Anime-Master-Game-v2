@@ -2016,7 +2016,7 @@ async function updateRoomAggregate(
   return data;
 }
 
-async function getRoomWithPlayersById(roomId: string) {
+export async function getRoomWithPlayersById(roomId: string) {
   const room = await getDbRoomById(roomId);
   if (!room) {
     return null;
@@ -2200,18 +2200,37 @@ export async function leaveRoom(roomId: string, playerId: string) {
     return null;
   }
 
-  const isLeavingPresenter = room.current_presenter_player_id === playerId;
+  return await removeRoomMembers(room, new Set([playerId]));
+}
+
+export async function autoLeaveDisconnectedLobbyMembers(roomId: string, selectPlayers: (room: Room) => Set<string>) {
+  const storedRoom = await getDbRoomById(roomId);
+  if (!storedRoom || (storedRoom.game_status !== "LOBBY" && storedRoom.game_status !== "QUESTION_SETUP")) {
+    return { room: null, changed: false };
+  }
+  const room = toRoom(storedRoom);
+  const players = selectPlayers(room);
+  players.delete(room.hostPlayerId);
+  if (room.currentPresenterPlayerId) players.delete(room.currentPresenterPlayerId);
+  if (!players.size) return { room, changed: false };
+  return { room: await removeRoomMembers(storedRoom, players), changed: true };
+}
+
+async function removeRoomMembers(room: DbRoom, playerIds: ReadonlySet<string>) {
+  const roomId = room.id;
+
+  const isLeavingPresenter = room.current_presenter_player_id != null && playerIds.has(room.current_presenter_player_id);
   if (isLeavingPresenter && room.game_status === "PLAYING") {
     throw new Error("游戏进行中，出题人不能直接离开房间。");
   }
 
-  const isLeavingHost = room.host_player_id === playerId;
+  const isLeavingHost = playerIds.has(room.host_player_id);
   const currentPlayers = getRoomStatePlayers(room);
-  const remainingPlayers = currentPlayers.filter((player) => player.id !== playerId);
+  const remainingPlayers = currentPlayers.filter((player) => !playerIds.has(player.id));
   if (remainingPlayers.length === currentPlayers.length) return toRoom(room, currentPlayers);
 
   if (room.game_status === "PLAYING" && room.current_game_id) {
-    await removePlayerFromCurrentGame(room.current_game_id, playerId);
+    for (const playerId of playerIds) await removePlayerFromCurrentGame(room.current_game_id, playerId);
   }
 
   const currentHostStillPresent = remainingPlayers.some((player) => player.id === room.host_player_id);
@@ -2229,7 +2248,7 @@ export async function leaveRoom(roomId: string, playerId: string) {
   }
 
   const assignments = normalizeTeamAssignments(room.lobby_team_assignments);
-  delete assignments[playerId];
+  for (const playerId of playerIds) delete assignments[playerId];
   const roomUpdates: Partial<DbRoom> = {
     host_player_id: nextHost.id,
     lobby_team_assignments: JSON.stringify(assignments),

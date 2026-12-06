@@ -65,9 +65,11 @@ class LocalWorker {
 
   async start() {
     assert.equal(this.process, null);
-    const child = spawn(process.execPath, [WRANGLER, "dev", "--local", "--ip", "127.0.0.1", "--port", String(this.port), "--inspector-port", String(this.port + 1), "--persist-to", this.persistTo, "--show-interactive-dev-session=false", "--log-level=error"], {
+    const workerEnv = { ...process.env, CI: "1" };
+    for (const key of Object.keys(workerEnv)) if (/^(https?|all)_proxy$/i.test(key)) delete workerEnv[key];
+    const child = spawn(process.execPath, [WRANGLER, "dev", "--local", "--ip", "127.0.0.1", "--port", String(this.port), "--inspector-port", String(this.port + 1), "--persist-to", this.persistTo, "--show-interactive-dev-session=false", "--log-level", process.argv.includes("--auto-leave") ? "log" : "error"], {
       cwd: ROOT,
-      env: { ...process.env, CI: "1" },
+      env: workerEnv,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -165,14 +167,20 @@ class RuntimeClient {
     const url = `${this.worker.wsBaseUrl}/api/realtime/${encodeURIComponent(this.topic)}/ws?playerId=${encodeURIComponent(this.playerId)}`;
     const socket = new WebSocket(url);
     this.socket = socket;
+    this.lastClose = null;
     await new Promise((resolveOpen, reject) => {
       const timer = setTimeout(() => reject(new Error(`WebSocket open timeout for ${this.playerId}`)), REQUEST_TIMEOUT_MS);
       socket.addEventListener("open", () => { clearTimeout(timer); resolveOpen(); }, { once: true });
       socket.addEventListener("error", () => { clearTimeout(timer); reject(new Error(`WebSocket open failed for ${this.playerId}`)); }, { once: true });
     });
     socket.addEventListener("message", (event) => this.onMessage(event.data));
-    socket.addEventListener("close", () => {
-      for (const entry of this.pending.values()) entry.reject(new Error(`WebSocket closed for ${this.playerId}`));
+    socket.addEventListener("close", (event) => {
+      if (this.socket && this.socket !== socket) return;
+      this.lastClose = `${event.code} ${event.reason}`;
+      for (const entry of this.pending.values()) {
+        clearTimeout(entry.timer);
+        entry.reject(new Error(`WebSocket closed for ${this.playerId}: ${this.lastClose}`));
+      }
       this.pending.clear();
     });
     this.connectedPayload = await this.waitFor((message) => message.type === "connected");
@@ -218,7 +226,7 @@ class RuntimeClient {
   }
 
   action(name, args, mutation) {
-    assert.equal(this.socket?.readyState, WebSocket.OPEN, `WebSocket is not open for ${this.playerId}`);
+    assert.equal(this.socket?.readyState, WebSocket.OPEN, `WebSocket is not open for ${this.playerId} (${this.lastClose ?? "close pending"})`);
     const clientActionId = crypto.randomUUID();
     this.metrics.wsActions += 1;
     const promise = new Promise((resolveAction, reject) => {
@@ -677,6 +685,9 @@ async function main() {
     assert.equal(result.unexpectedWsErrors, 0);
     assert.equal(result.internalErrorLogMatches, 0);
     console.log(JSON.stringify(result, null, 2));
+  } catch (error) {
+    console.error(worker.logs.slice(-8_000));
+    throw error;
   } finally {
     for (const context of contexts) for (const client of context.clients.values()) client.close();
     await worker.stop();
@@ -684,4 +695,54 @@ async function main() {
   }
 }
 
-await main();
+async function testRealAutoLeave() {
+  const persistTo = await mkdtemp(join(tmpdir(), "anime-authority-auto-leave-"));
+  assert.ok(resolve(persistTo).startsWith(resolve(tmpdir())), "temporary persistence escaped the OS temp directory");
+  const worker = new LocalWorker(await freePort(), persistTo);
+  const metrics = new RuntimeMetrics();
+  const clients = new Map();
+  try {
+    await runWrangler(["d1", "migrations", "apply", "DB", "--local", "--persist-to", persistTo]);
+    await worker.start();
+    const room = await rpc(worker, metrics, "createRoom", ["host", "Host", { visibility: "PUBLIC" }]);
+    for (const [id, role] of [["presenter", "PLAYER"], ["player", "PLAYER"], ["spectator", "SPECTATOR"], ["observer", "SPECTATOR"]]) {
+      await rpc(worker, metrics, "joinRoom", [room.code, id, id, role]);
+    }
+    await rpc(worker, metrics, "selectPresenterForRound", [room.id, "host", "presenter"]);
+    await Promise.all(["host", "presenter", "player", "spectator", "observer"].map(async (id) => {
+      const client = new RuntimeClient(worker, `room:${room.id}`, id, metrics);
+      clients.set(id, client);
+      await client.connect();
+    }));
+    const observer = clients.get("observer");
+    const removal = observer.waitFor((message) => message.name === "autoLeaveDisconnectedMembers", 135_000);
+    void removal.catch(() => undefined);
+    const disconnected = observer.waitFor((message) => message.deltas?.some((delta) => delta.type === "connection_presence_changed" &&
+      delta.changes.some(({ playerId, disconnectedAt }) => playerId === "player" && disconnectedAt != null)));
+    for (const id of ["host", "presenter", "player", "spectator"]) clients.get(id).close();
+    const presence = await disconnected.catch((error) => { throw new Error("Missing last-socket disconnect broadcast", { cause: error }); });
+    const recordedAt = presence.deltas.flatMap((delta) => delta.changes ?? []).find(({ playerId }) => playerId === "player").disconnectedAt;
+    assert.equal((await rpc(worker, metrics, "getRoomWithPlayers", [room.code])).players.length, 5);
+    console.log("Local auto-leave probe observed the disconnect and is waiting for the 120-second alarm.");
+    const update = await removal.catch((error) => { throw new Error("Missing auto-leave room update after the 120-second grace period", { cause: error }); });
+    assert.ok(Date.now() - recordedAt >= 120_000, "automatically left before the full grace period");
+    const roster = update.deltas.find((delta) => delta.type === "room_updated").room.players;
+    assert.deepEqual(roster.map(({ id }) => id).sort(), ["host", "observer", "presenter"]);
+    const directory = await (await fetch(`${worker.baseUrl}/api/public-rooms`)).json();
+    const entry = directory.rooms.find(({ id }) => id === room.id);
+    assert.deepEqual([entry.playerCount, entry.spectatorCount], [2, 1]);
+    const rejoined = await rpc(worker, metrics, "joinRoom", [room.code, "player", "player", "PLAYER"]);
+    assert.equal(rejoined.room.players.find(({ id }) => id === "player")?.role, "PLAYER");
+    console.log(JSON.stringify({ event: "authority_local_auto_leave_passed", elapsedMs: Date.now() - recordedAt }));
+  } catch (error) {
+    console.error(worker.logs.slice(-8_000));
+    throw error;
+  } finally {
+    for (const client of clients.values()) client.close();
+    await worker.stop();
+    await removeTempPersistence(persistTo);
+  }
+}
+
+if (process.argv.includes("--auto-leave")) await testRealAutoLeave();
+else await main();

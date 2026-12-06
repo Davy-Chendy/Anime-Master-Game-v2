@@ -2845,9 +2845,13 @@ export function ImageRevealGame({
   let teamBattleTaskMeta = "";
   let teamBattleTaskTone = "border-slate-200 bg-white";
   let teamBattleTaskBadge = "待机";
+  const teamBattleHasNoMembers = Boolean(teamBattleState && !teamBattleState.teams.red.length && !teamBattleState.teams.blue.length);
 
   if (teamBattleState) {
-    if (isPresenter) {
+    if (teamBattleHasNoMembers && teamBattleState.phase !== "REVIEW") {
+      teamBattleTaskTitle = "双方队伍都没有成员";
+      teamBattleTaskDetail = "等待出题人公布答案";
+    } else if (isPresenter) {
       teamBattleTaskTone = "border-slate-200 bg-white";
       teamBattleTaskBadge = "裁判";
       if (teamBattleState.phase === "PRESENTER_BLOCK") {
@@ -5185,12 +5189,12 @@ export function ImageRevealGame({
                     className="mt-4 w-full"
                     type="button"
                     onClick={handleAdvanceTeamBattleTurn}
-                    disabled={isAdvancingTeamBattleTurn}
+                    disabled={isAdvancingTeamBattleTurn || teamBattleHasNoMembers}
                   >
                     {isAdvancingTeamBattleTurn ? "切换中…" : "进入下一轮"}
                   </Button>
                 ) : (
-                  <p className="mt-3 text-[var(--muted)]">等待出题人进入下一轮</p>
+                  <p className="mt-3 text-[var(--muted)]">{teamBattleHasNoMembers ? "等待出题人公布答案" : "等待出题人进入下一轮"}</p>
                 )}
               </div>
             ) : null}

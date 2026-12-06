@@ -2,15 +2,23 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { applyConnectionPresenceChanges, CONNECTION_DISCONNECTED_GRACE_MS, isConnectionDisconnected } from "../src/lib/connectionPresence";
-import type { ConnectionPresenceChange } from "../src/types/game";
-import { CONNECTION_PRESENCE_STORAGE_KEY, RoomConnectionPresence } from "../worker/roomConnectionPresence";
+import type { ConnectionPresenceChange, Room } from "../src/types/game";
+import { AUTO_LEAVE_DISCONNECTED_MS, CONNECTION_PRESENCE_STORAGE_KEY, RoomConnectionPresence } from "../worker/roomConnectionPresence";
 
 class PresenceStorage {
   readonly values = new Map<string, unknown>();
   putCount = 0;
   deleteCount = 0;
+  failNextPut = false;
   async get<T>(key: string) { return this.values.get(key) as T | undefined; }
-  async put(key: string, value: unknown) { this.putCount += 1; this.values.set(key, structuredClone(value)); }
+  async put(key: string, value: unknown) {
+    if (this.failNextPut) {
+      this.failNextPut = false;
+      throw new Error("transient KV failure");
+    }
+    this.putCount += 1;
+    this.values.set(key, structuredClone(value));
+  }
   async delete(key: string) { this.deleteCount += 1; this.values.delete(key); }
 }
 
@@ -137,4 +145,51 @@ test("50-player disconnect and reconnect storms are coalesced into one write and
   assert.equal(harness.storage.deleteCount, 1);
   assert.equal(harness.broadcasts.length, 2);
   assert.equal(harness.broadcasts[1].length, 50);
+});
+
+function presenceRoom(playerIds: string[]): Room {
+  return {
+    hostPlayerId: "host",
+    currentPresenterPlayerId: "presenter",
+    players: playerIds.map((id) => ({ id, joinedAt: new Date(1_000).toISOString() })),
+  } as Room;
+}
+
+test("auto-leave candidates protect the current host, presenter, connected and newly joined identities", async () => {
+  const ids = ["host", "presenter", "player", "spectator", "connected", "rejoined"];
+  const storage = new PresenceStorage();
+  storage.values.set(CONNECTION_PRESENCE_STORAGE_KEY, {
+    version: 1,
+    disconnectedAtByPlayerId: Object.fromEntries(ids.map((id) => [id, 5_000])),
+  });
+  const harness = createHarness(ids, storage);
+  harness.sockets.push(new PresenceSocket({ topic: "room:A", playerId: "connected" }));
+  assert.equal(await harness.presence.hasDisconnects(), true);
+  const room = presenceRoom(ids);
+  room.players.find(({ id }) => id === "rejoined")!.joinedAt = new Date(6_000).toISOString();
+  const expectedDueAt = 5_000 + AUTO_LEAVE_DISCONNECTED_MS;
+  assert.deepEqual([...harness.presence.getAutoLeaveCandidates(room)], [["player", expectedDueAt], ["spectator", expectedDueAt]]);
+
+  room.currentPresenterPlayerId = "player";
+  assert.deepEqual([...harness.presence.getAutoLeaveCandidates(room)], [["presenter", expectedDueAt], ["spectator", expectedDueAt]]);
+});
+
+test("a fresh disconnect after brief reconnect uses the latest close even if the older close is replayed and storage fails", async () => {
+  const harness = createHarness(["player"]);
+  const first = new PresenceSocket({ topic: "room:A", playerId: "player" });
+  harness.sockets.push(first);
+  harness.presence.handleDisconnect(first as unknown as WebSocket, 2_000);
+  await harness.presence.flushNow();
+
+  const second = new PresenceSocket({ topic: "room:A", playerId: "player" });
+  harness.sockets.push(second);
+  await harness.presence.handleConnect("player");
+  assert.equal(harness.presence.getAutoLeaveCandidates(presenceRoom(["player"])).size, 0);
+  harness.presence.handleDisconnect(first as unknown as WebSocket, 8_000);
+  harness.presence.handleDisconnect(second as unknown as WebSocket, 9_000);
+  harness.storage.failNextPut = true;
+  await assert.rejects(harness.presence.flushNow(), /transient KV failure/);
+  assert.equal(harness.presence.getAutoLeaveCandidates(presenceRoom(["player"])).size, 0);
+  await harness.presence.flushNow();
+  assert.equal(harness.presence.getAutoLeaveCandidates(presenceRoom(["player"])).get("player"), 9_000 + AUTO_LEAVE_DISCONNECTED_MS);
 });

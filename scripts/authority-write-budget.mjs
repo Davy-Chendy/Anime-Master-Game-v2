@@ -36,6 +36,19 @@ const vnextBoundaryRows = questions * 2;
 const vnextProjectionRows = 2;
 const vnextRows = vnextCheckpointRows + vnextBoundaryRows + vnextProjectionRows;
 
+const autoLeaveCandidatesPerGame = players - 1;
+const autoLeaveBatchesPerDayAt60Games = autoLeaveCandidatesPerGame * 60;
+const autoLeaveBudget = {
+  candidatesPerGame: autoLeaveCandidatesPerGame,
+  concentratedBatchesPerDayAt60Games: autoLeaveCandidatesPerGame > 0 ? 60 : 0,
+  staggeredBatchesPerDayAt60Games: autoLeaveBatchesPerDayAt60Games,
+  staggeredExtraAlarmScheduleRowsPerDay: autoLeaveBatchesPerDayAt60Games * 2,
+  activeCheckpointRowsPerBatch: 1,
+  activeD1WritesPerBatch: 0,
+  lobbyD1RoomRowsUpdatedPerBatch: 1,
+  staggeredBatchesWith50SpectatorsPerDay: (autoLeaveCandidatesPerGame + 50) * 60,
+};
+
 // TEAM_BATTLE timer example used by the rules/budget review: one question,
 // six active team members, presenter block selection disabled by default, ten
 // reveal phases and ten guess phases. Enabling the advanced option adds one
@@ -139,6 +152,16 @@ if (players === 50 && questions === 30) {
     websocketGenerationReadsAt50People10Rooms: 500,
   });
   assert.ok(vnextRows >= 150 && vnextRows <= 300, `vNext write target missed: ${vnextRows}`);
+  assert.deepEqual(autoLeaveBudget, {
+    candidatesPerGame: 49,
+    concentratedBatchesPerDayAt60Games: 60,
+    staggeredBatchesPerDayAt60Games: 2_940,
+    staggeredExtraAlarmScheduleRowsPerDay: 5_880,
+    activeCheckpointRowsPerBatch: 1,
+    activeD1WritesPerBatch: 0,
+    lobbyD1RoomRowsUpdatedPerBatch: 1,
+    staggeredBatchesWith50SpectatorsPerDay: 5_940,
+  });
   assert.ok(d1EstimatedRows.upper <= 500, `D1 final projection target missed: ${d1EstimatedRows.upper}`);
   assert.ok(manifestSavingsAt60Games >= 8_900, `manifest daily write saving target missed: ${manifestSavingsAt60Games}`);
   assert.ok(aggregatePlayerWriteTarget.upper < productionPlayerRoomBaseline.playerWrites / 4);
@@ -194,6 +217,7 @@ console.log(JSON.stringify({
     questionBoundaryRows: vnextBoundaryRows,
     finalProjectionRows: vnextProjectionRows,
     estimatedRowsWritten: vnextRows,
+    autoLeaveBudget,
     teamBlockSelectionBudget,
     teamTurnResultBudget,
     teamTimerExample: {

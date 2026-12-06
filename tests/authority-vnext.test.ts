@@ -5,7 +5,9 @@ import { DatabaseSync } from "node:sqlite";
 
 import { RoomGameAuthority } from "../worker/roomGameAuthority";
 import { ATTACHMENT_BUDGET_BYTES, RoomAuthorityVNext, type VNextMutationEnvelope, type VNextSocketAttachment } from "../worker/roomAuthorityVNext";
-import { getVNextAnswerViewerIds, projectSpectatorBootstrapSnapshot, projectSpectatorRoundSnapshot } from "../worker/index";
+import { getVNextAnswerViewerIds, projectSpectatorBootstrapSnapshot, projectSpectatorRoundSnapshot, RoomDurableObjectV3, type Env } from "../worker/index";
+import { AUTO_LEAVE_DISCONNECTED_MS, CONNECTION_PRESENCE_STORAGE_KEY } from "../worker/roomConnectionPresence";
+import { RoomRuntimeV3Storage } from "../worker/roomRuntimeV3";
 import { decodeQuestionSetManifest, encodeQuestionSetManifest } from "../worker/questionSetManifest";
 import { decodeRoomState, encodeRoomState } from "../worker/roomStateManifest";
 import { removePlayerFromTeamBattleState } from "../worker/gameService";
@@ -82,6 +84,7 @@ class FakeState {
   readonly sockets: FakeSocket[] = [];
   id = { toString: () => "test-room" };
   getWebSockets() { return this.sockets as unknown as WebSocket[]; }
+  blockConcurrencyWhile(callback: () => Promise<void>) { void callback(); }
   waitUntil() {}
 }
 
@@ -3659,6 +3662,58 @@ test("legacy TEAM_BATTLE member leave uses the same all-submitted grace", () => 
   const next = removePlayerFromTeamBattleState(state, "p1", 5_000);
   assert.deepEqual(next.teams.red, ["p0"]);
   assert.equal(next.voteDeadlineAt, new Date(10_000).toISOString());
+});
+
+test("50-person, 30-question auto-leave batches both teams after a game deadline at the same time", async () => {
+  const d1 = { prepare() { throw new Error("active auto-leave must not read or write D1"); } } as unknown as D1Database;
+  const { state, authority } = createAuthority(49, d1, 30);
+  const aggregate = authority.getAggregate()!;
+  const host = socketFor(state, "host") as unknown as FakeSocket;
+  const deadlineAt = Date.now() - 1_000;
+  const members = aggregate.players.filter(({ id }) => id !== "host").map(({ id }) => id);
+  aggregate.gameSession!.gameMode = "TEAM_BATTLE";
+  aggregate.gameSession!.teamBattleState = {
+    teams: { red: [members[0]], blue: members.slice(1) }, initialTeams: { red: [members[0]], blue: members.slice(1) },
+    activeTeam: "red", phase: "REVEAL_VOTE", presenterBlockEnabled: false, revealBlockCount: 45, revealLimit: 1, turnNumber: 1,
+    revealVoteSeconds: 12, guessVoteSeconds: 35, voteDeadlineAt: new Date(deadlineAt).toISOString(),
+    revealVotes: { [members[0]]: [8] }, guessVotes: {}, previousTurnAction: null, pendingGuess: null, teamScores: { red: 1, blue: 0 },
+  };
+  aggregate.deadline = { kind: "team-vote", gameId: "g1", questionIndex: 0, phaseKey: "REVEAL_VOTE:1", runAtMs: deadlineAt };
+  const playerScore = aggregate.scores.find(({ playerId }) => playerId === members[0])!;
+  playerScore.score = 1;
+  playerScore.correctCount = 1;
+  authority.handleMutation(null, envelope(members[0], 1, "submitTeamBattleRevealVote", { playerId: members[0], selectedBlocks: [8], revealBlockCount: 45 }), deadlineAt - 2_000);
+  await authority.forceCheckpoint("phase-boundary");
+  const writes = state.storage.sql.activeWrites;
+  await state.storage.put(CONNECTION_PRESENCE_STORAGE_KEY, {
+    version: 1,
+    disconnectedAtByPlayerId: Object.fromEntries(members.map((id) => [id, deadlineAt - AUTO_LEAVE_DISCONNECTED_MS])),
+  });
+
+  const object = new RoomDurableObjectV3(state as unknown as DurableObjectState, { DB: d1 } as Env);
+  new RoomRuntimeV3Storage(state.storage as unknown as DurableObjectStorage).ensureRoom("r1");
+  await object.alarm();
+  const restored = new RoomAuthorityVNext(state as unknown as DurableObjectState, d1);
+  await restored.restoreFromStorage();
+  const settled = restored.getAggregate()!;
+  assert.deepEqual(settled.players.map(({ id }) => id), ["host"]);
+  assert.equal(settled.gameParticipants.length, 49);
+  assert.equal(settled.scores.find(({ playerId }) => playerId === members[0])?.score, 1);
+  assert.deepEqual(settled.gameSession?.revealedBlocks, [8]);
+  assert.deepEqual(settled.gameSession?.teamBattleState?.teamScores, { red: 1, blue: 0 });
+  assert.deepEqual(settled.gameSession?.teamBattleState?.teams, { red: [], blue: [] });
+  assert.equal(settled.gameSession?.teamBattleState?.phase, "GUESS_VOTE");
+  assert.equal(settled.gameSession?.teamBattleState?.voteDeadlineAt, null);
+  assert.equal(settled.committedSeqByActor[members[0]], 1, "auto-leave must not consume a player's action sequence");
+  assert.equal(restored.getDeadline(), null);
+  assert.equal(await state.storage.getAlarm(), null);
+  assert.equal(state.storage.sql.activeWrites - writes, 2, "one gameplay checkpoint plus one auto-leave checkpoint");
+  const messages = host.sent.map((value) => JSON.parse(value));
+  const autoLeaves = messages.filter((message) => message.name === "autoLeaveDisconnectedMembers");
+  assert.equal(autoLeaves.length, 1);
+  assert.deepEqual(autoLeaves[0].deltas.map((delta: { type: string }) => delta.type), ["room_updated", "game_session_updated"]);
+  await object.alarm({ retryCount: 1, isRetry: true });
+  assert.equal(state.storage.sql.activeWrites - writes, 2);
 });
 
 test("TEAM_BATTLE skip keeps the only non-empty team and does not create an empty-team Alarm loop", () => {

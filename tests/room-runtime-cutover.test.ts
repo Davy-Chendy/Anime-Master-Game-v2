@@ -6,8 +6,9 @@ import { DatabaseSync } from "node:sqlite";
 
 import { CURRENT_ROOM_RUNTIME_GENERATION } from "../src/lib/roomRuntime";
 import type { GameDatabase, GamePreparedStatement } from "../worker/d1QueryCompat";
-import { RoomDurableObject, RoomDurableObjectV3, type Env } from "../worker/index";
+import { listPublicRooms, RoomDurableObject, RoomDurableObjectV3, type Env } from "../worker/index";
 import { RoomAuthorityVNext } from "../worker/roomAuthorityVNext";
+import { AUTO_LEAVE_DISCONNECTED_MS, CONNECTION_PRESENCE_BATCH_MS, CONNECTION_PRESENCE_STORAGE_KEY } from "../worker/roomConnectionPresence";
 import { RoomRuntimeV3Storage } from "../worker/roomRuntimeV3";
 import { decodeRoomState, encodeRoomState } from "../worker/roomStateManifest";
 import type { Player } from "../src/types/game";
@@ -30,6 +31,7 @@ class Cursor<T extends Record<string, unknown>> {
 
 class StorageAdapter {
   readonly db = new DatabaseSync(":memory:");
+  private readonly kv = new Map<string, unknown>();
   failOn = "";
   deletedAlarmCount = 0;
   private alarmAt: number | null = null;
@@ -57,6 +59,9 @@ class StorageAdapter {
     }
   }
   async getAlarm() { return this.alarmAt; }
+  async get<T>(key: string) { return this.kv.get(key) as T | undefined; }
+  async put(key: string, value: unknown) { this.kv.set(key, structuredClone(value)); }
+  async delete(key: string) { return this.kv.delete(key); }
   async setAlarm(value: number | Date) { this.alarmAt = typeof value === "number" ? value : value.getTime(); }
   async deleteAlarm() {
     this.alarmAt = null;
@@ -346,6 +351,76 @@ test("retired Room DO cancels its Alarm without creating SQLite tables", async (
   await new RoomDurableObject(state).alarm();
   assert.equal(storage.deletedAlarmCount, 1);
   assert.equal(storage.db.prepare("SELECT COUNT(*) count FROM sqlite_master WHERE type='table'").get().count, 0);
+});
+
+test("a recovered Room DO batches 49 players and 50 spectators into one lobby CAS after a failed attempt", async () => {
+  const db = new DatabaseAdapter();
+  applyMigrations(db.sqlite);
+  seedRejectedTeamStart(db.sqlite);
+  const storage = new StorageAdapter();
+  const roomId = "room-rejected";
+  const joinedAt = new Date(Date.now() - 600_000).toISOString();
+  const players: Player[] = [
+    { id: "host", roomId, nickname: "Host", isHost: true, role: "PLAYER", joinedAt },
+    ...Array.from({ length: 49 }, (_, index): Player => ({ id: `p${index}`, roomId, nickname: `P${index}`, isHost: false, role: "PLAYER", joinedAt })),
+    ...Array.from({ length: 50 }, (_, index): Player => ({ id: `s${index}`, roomId, nickname: `S${index}`, isHost: false, role: "SPECTATOR", joinedAt })),
+  ];
+  db.sqlite.prepare(`UPDATE rooms SET room_state_json=?, room_visibility='PUBLIC', member_count=50,spectator_count=50,
+    public_activity_at=?, updated_at=? WHERE id=?`).run(encodeRoomState(roomId, "host", players), joinedAt, joinedAt, roomId);
+  const env = { DB: db } as unknown as Env;
+  const host = new TestSocket({ topic: `room:${roomId}`, playerId: "host" });
+  const state = createV3State(storage, roomId, [host as unknown as WebSocket]);
+  const object = new RoomDurableObjectV3(state, env);
+  new RoomRuntimeV3Storage(storage as unknown as DurableObjectStorage).ensureRoom(roomId);
+  const disconnectedAt = Date.now() - AUTO_LEAVE_DISCONNECTED_MS + 60_000;
+  await storage.put(CONNECTION_PRESENCE_STORAGE_KEY, {
+    version: 1,
+    disconnectedAtByPlayerId: Object.fromEntries(players.map((player) => [player.id, disconnectedAt])),
+  });
+  await object.alarm();
+  assert.equal(await storage.getAlarm(), disconnectedAt + AUTO_LEAVE_DISCONNECTED_MS + CONNECTION_PRESENCE_BATCH_MS);
+  assert.equal(host.sent.length, 0);
+
+  await storage.put(CONNECTION_PRESENCE_STORAGE_KEY, {
+    version: 1,
+    disconnectedAtByPlayerId: Object.fromEntries(players.map((player) => [player.id, disconnectedAt - 65_000])),
+  });
+  const recovered = new RoomDurableObjectV3(state, env);
+  db.failNextMatching = 'UPDATE "rooms"';
+  await assert.rejects(recovered.alarm(), /injected transient D1 failure/);
+  assert.equal(db.sqlite.prepare("SELECT room_state_revision FROM rooms WHERE id=?").get(roomId)?.room_state_revision, 0);
+  assert.equal(host.sent.length, 0);
+  await recovered.alarm({ isRetry: true, retryCount: 1 });
+  const stored = db.sqlite.prepare("SELECT * FROM rooms WHERE id=?").get(roomId)!;
+  assert.equal(stored.room_state_revision, 1);
+  assert.equal(stored.public_activity_at, joinedAt);
+  assert.equal(stored.game_status, "QUESTION_SETUP");
+  assert.deepEqual(decodeRoomState(stored as Parameters<typeof decodeRoomState>[0]).map(({ id }) => id), ["host"]);
+  assert.deepEqual(host.sent.map((value) => JSON.parse(value).name), ["autoLeaveDisconnectedMembers"]);
+  assert.equal(await storage.getAlarm(), null);
+  const publicPage = await listPublicRooms(env);
+  assert.deepEqual(publicPage.rooms.map(({ playerCount, spectatorCount }) => [playerCount, spectatorCount]), [[1, 0]]);
+  await recovered.alarm({ isRetry: true, retryCount: 2 });
+  assert.equal(db.sqlite.prepare("SELECT room_state_revision FROM rooms WHERE id=?").get(roomId)?.room_state_revision, 1);
+  assert.equal(host.sent.length, 1);
+});
+
+test("a permanent lobby schema error stops automated Alarm retries", async () => {
+  const storage = new StorageAdapter();
+  let d1Attempts = 0;
+  const env = {
+    DB: { prepare() { d1Attempts += 1; throw new Error("no such table: rooms"); } },
+  } as unknown as Env;
+  const object = new RoomDurableObjectV3(createV3State(storage), env);
+  new RoomRuntimeV3Storage(storage as unknown as DurableObjectStorage).ensureRoom("room-rejected");
+  await storage.put(CONNECTION_PRESENCE_STORAGE_KEY, {
+    version: 1,
+    disconnectedAtByPlayerId: { p1: Date.now() - AUTO_LEAVE_DISCONNECTED_MS - 1_000 },
+  });
+  await object.alarm();
+  await object.alarm({ isRetry: true, retryCount: 1 });
+  assert.equal(d1Attempts, 1);
+  assert.equal(await storage.getAlarm(), null);
 });
 
 test("generation 3 V3 object rejects HTTP and expires stale sockets before business restore", async () => {

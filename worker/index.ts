@@ -20,7 +20,7 @@ import { getRoomNoticeUpdatedDelta } from "./roomNotice";
 import type { GameDatabase, GameDatabaseMutationTracker } from "./d1QueryCompat";
 import { getManifestImageUrls } from "./questionSetManifest";
 import { buildRoomChatTeamAudience, RoomChatRateLimiter, tryHandleRoomChatMessage } from "./roomChat";
-import { RoomConnectionPresence } from "./roomConnectionPresence";
+import { CONNECTION_PRESENCE_BATCH_MS, RoomConnectionPresence } from "./roomConnectionPresence";
 import {
   isR2ImageUploadTooLarge,
   R2_IMAGE_UPLOAD_MAX_BYTES,
@@ -251,6 +251,7 @@ const TEAM_BATTLE_VOTE_ALARM_RETRY_DELAY_MS = 1000;
 const TEAM_BATTLE_VOTE_ALARM_MAX_ATTEMPTS = 3;
 const BUSINESS_ALARM_RECOVERY_RETRY_DELAY_MS = 30_000;
 const BUSINESS_ALARM_MIN_SCHEDULE_DELAY_MS = 1000;
+const ROOM_ALARM_PERMANENT_ERROR = /no such (table|column)|schema|不兼容/i;
 const REMOTE_IMAGE_FETCH_MAX_BYTES = 20 * 1024 * 1024;
 const R2_IMAGE_ROUTE_PREFIX = "/api/r2-images/";
 const ROOM_CLEANUP_IDLE_MS = 48 * 60 * 60 * 1000;
@@ -382,10 +383,12 @@ type CallableGameServiceName = {
   [Name in keyof typeof gameService]: (typeof gameService)[Name] extends (...args: never[]) => unknown ? Name : never;
 }[keyof typeof gameService] & string;
 type InternalGameServiceName =
+  | "autoLeaveDisconnectedLobbyMembers"
   | "dissolveRoomOnPageExit"
   | "createQuestionSetFromUrlText"
   | "getDeadlineStateForRoomId"
   | "getRoomIdForGameSession"
+  | "getRoomWithPlayersById"
   | "parseImageUrlsText"
   | "parseQuestionImportText"
   | "runWithGameDatabase";
@@ -2846,6 +2849,10 @@ export class RoomDurableObjectV3 {
   private lastActionReceivedAtMs = 0;
   private projectionFlushQueue: Promise<void> = Promise.resolve();
   private readonly connectionPresence: RoomConnectionPresence;
+  private presenceRoom: Room | null | undefined;
+  private presenceAlarmReconcileQueued = false;
+  private presenceAlarmCircuitOpen = false;
+  private alarmReconcileQueue = Promise.resolve();
 
   constructor(private readonly state: DurableObjectState, private readonly env: Env) {
     this.authority = new RoomGameAuthority(state.storage, env.DB);
@@ -2854,16 +2861,13 @@ export class RoomDurableObjectV3 {
     this.connectionPresence = new RoomConnectionPresence(
       state,
       () => this.authorityTopic,
-      (changes) => this.sendVNextDelta("connectionPresence", {
-        scope: "room",
-        type: "connection_presence_changed",
-        changes,
-      }),
+      (changes) => {
+        this.schedulePresenceAlarmReconcile();
+        this.sendVNextDelta("connectionPresence", { scope: "room", type: "connection_presence_changed", changes });
+      },
       () => {
-        const aggregate = this.authorityVNext.getAggregate();
-        if (!aggregate) return null;
-        if (aggregate.dissolved || !aggregate.room) return new Set<string>();
-        return new Set(aggregate.players.map((player) => player.id));
+        const room = this.getPresenceRoom();
+        return room === undefined ? null : new Set(room?.players.map((player) => player.id));
       },
     );
     state.blockConcurrencyWhile(async () => this.runtime.initializeSchema());
@@ -3132,6 +3136,7 @@ export class RoomDurableObjectV3 {
         logAuxiliaryFailure("websocket_attachment_initialize_failed", error, { topic, playerId: playerId ?? null });
       }
       const connectionPresenceSnapshot = await this.connectionPresence.handleConnect(playerId);
+      if (connectionPresenceSnapshot.length) this.schedulePresenceAlarmReconcile();
       const connectedAggregate = this.authorityVNext.getAggregate();
       const connectedGameId = connectedAggregate && (
         connectedAggregate.cutoverState === "active" ||
@@ -3479,11 +3484,11 @@ export class RoomDurableObjectV3 {
       const attachment = socket.deserializeAttachment() as VNextSocketAttachment | null;
       if (attachment?.topic) this.authorityTopic = attachment.topic;
     } catch { /* Presence ignores sockets without a readable attachment. */ }
+    this.connectionPresence.handleDisconnect(socket);
     if (this.authorityVNext.hasStoredState()) {
       const receipt = await this.authorityVNext.handleSocketClose(socket);
       if (receipt) this.broadcastVNextDurableAck(receipt);
     }
-    this.connectionPresence.handleDisconnect(socket);
     try { socket.close(code, reason); } catch { /* The peer may already be closed. */ }
   }
 
@@ -3496,11 +3501,11 @@ export class RoomDurableObjectV3 {
       const attachment = socket.deserializeAttachment() as VNextSocketAttachment | null;
       if (attachment?.topic) this.authorityTopic = attachment.topic;
     } catch { /* Presence ignores sockets without a readable attachment. */ }
+    this.connectionPresence.handleDisconnect(socket);
     if (this.authorityVNext.hasStoredState()) {
       const receipt = await this.authorityVNext.handleSocketClose(socket);
       if (receipt) this.broadcastVNextDurableAck(receipt);
     }
-    this.connectionPresence.handleDisconnect(socket);
     try { socket.close(1011, "实时连接异常。"); } catch { /* The peer may already be closed. */ }
   }
 
@@ -4065,11 +4070,7 @@ export class RoomDurableObjectV3 {
   }
 
   private sendVNextOutcome(name: string, outcome: VNextMutationOutcome) {
-    if (name === "leaveRoom" || name === "kickPlayerFromRoom" || name === "dissolveRoom") {
-      this.state.waitUntil(this.connectionPresence.handleRosterChanged().catch((error) => {
-        logAuxiliaryFailure("connection_presence_roster_cleanup_failed", error, { name });
-      }));
-    }
+    this.recordPresenceRoster(outcome.publicDeltas);
     if (outcome.publicDeltas.length) this.sendVNextPublicDeltas(name, outcome.publicDeltas);
     const aggregate = this.authorityVNext.getAggregate();
     const presenterId = aggregate?.gameSession?.presenterPlayerId;
@@ -4212,18 +4213,94 @@ export class RoomDurableObjectV3 {
     }));
   }
 
-  private async reconcileVNextAlarm() {
+  private getAuthorityPresenceRoom(): Room | null | undefined {
+    const authority = this.authorityVNext.getAggregate();
+    if (authority?.dissolved) return null;
+    if (shouldUseVNextRoomState(authority, this.authorityVNext.hasPendingRoomHandoff())) return authority?.room ?? null;
+    return undefined;
+  }
+
+  private getPresenceRoom(): Room | null | undefined {
+    const authorityRoom = this.getAuthorityPresenceRoom();
+    return authorityRoom === undefined ? this.presenceRoom : authorityRoom;
+  }
+
+  private recordPresenceRoster(deltas: readonly RealtimeDelta[]) {
+    for (const delta of deltas) {
+      if (delta.scope !== "room") continue;
+      if (delta.type === "room_updated") this.presenceRoom = delta.room;
+      else if (delta.type === "room_dissolved") this.presenceRoom = null;
+      else continue;
+      this.schedulePresenceAlarmReconcile();
+      this.state.waitUntil(this.connectionPresence.handleRosterChanged().catch((error) => {
+        logAuxiliaryFailure("connection_presence_roster_cleanup_failed", error);
+      }));
+    }
+  }
+
+  private schedulePresenceAlarmReconcile(attempt = 0) {
+    if (this.presenceAlarmReconcileQueued || this.presenceAlarmCircuitOpen) return;
+    this.presenceAlarmReconcileQueued = true;
+    const task = this.actionQueue.then(async () => {
+      this.presenceAlarmReconcileQueued = false;
+      if (!this.authorityVNext.getAggregate() && this.authorityVNext.hasStoredState()) {
+        await this.restoreVNextAuthority({ reconcileAlarm: false });
+      }
+      await this.reconcileVNextAlarm();
+    });
+    this.actionQueue = task.catch((error) => {
+      logAuxiliaryFailure("connection_presence_alarm_reconcile_failed", error, { attempt });
+      if (ROOM_ALARM_PERMANENT_ERROR.test(String(error))) {
+        this.presenceAlarmCircuitOpen = true;
+      } else if (attempt < 4 && !this.presenceAlarmReconcileQueued) {
+        this.presenceAlarmReconcileQueued = true;
+        this.state.waitUntil(new Promise<void>((resolve) => {
+          setTimeout(() => {
+            this.presenceAlarmReconcileQueued = false;
+            this.schedulePresenceAlarmReconcile(attempt + 1);
+            resolve();
+          }, BUSINESS_ALARM_MIN_SCHEDULE_DELAY_MS * 2 ** attempt);
+        }));
+      }
+    });
+    this.state.waitUntil(this.actionQueue);
+  }
+
+  private async getAutoLeaveCandidates(): Promise<Map<string, number>> {
+    if (this.presenceAlarmCircuitOpen || !await this.connectionPresence.hasDisconnects()) return new Map();
+    const roomId = this.getAuthorityRoomId();
+    if (!roomId) return new Map();
+    let room = this.getPresenceRoom();
+    if (room === undefined) {
+      room = this.presenceRoom = await runWithGameDatabase(this.env, () => gameService.getRoomWithPlayersById(roomId));
+    }
+    return room ? this.connectionPresence.getAutoLeaveCandidates(room) : new Map();
+  }
+
+  private reconcileVNextAlarm() {
+    const task = this.alarmReconcileQueue.then(() => this.updateRoomAlarm());
+    this.alarmReconcileQueue = task.catch(() => undefined);
+    return task;
+  }
+
+  private async updateRoomAlarm() {
     this.authorityVNext.markDeadlineRepairPending();
+    const candidates = await this.getAutoLeaveCandidates();
     const deadline = this.authorityVNext.getDeadline();
+    const nextAutoLeave = Math.min(...candidates.values());
+    // Give nearby disconnects one presence batch window without delaying gameplay.
+    const runAt = Math.min(deadline?.runAtMs ?? Infinity, nextAutoLeave + CONNECTION_PRESENCE_BATCH_MS);
     const current = await this.state.storage.getAlarm();
-    if (!deadline) {
+    if (!Number.isFinite(runAt)) {
       if (current != null) await this.state.storage.deleteAlarm();
       this.authorityVNext.recordAlarmScheduled(current != null);
       this.authorityVNext.acknowledgeDeadlineRepair();
       return;
     }
-    const scheduledAt = Math.max(deadline.runAtMs, Date.now() + BUSINESS_ALARM_MIN_SCHEDULE_DELAY_MS);
-    if (current === scheduledAt) {
+    const now = Date.now();
+    const earliest = now + BUSINESS_ALARM_MIN_SCHEDULE_DELAY_MS;
+    const scheduledAt = Math.max(runAt, earliest);
+    if (current === scheduledAt || (current != null && current <= earliest && runAt <= now)) {
       this.authorityVNext.recordAlarmScheduled(false);
       this.authorityVNext.acknowledgeDeadlineRepair();
       return;
@@ -4473,32 +4550,76 @@ export class RoomDurableObjectV3 {
       await this.retireOldGeneration();
       return;
     }
-    if (this.authorityVNext.hasStoredState()) {
-      try {
+    try {
+      if (!this.authorityTopic) {
+        const roomId = this.runtime.getRoomId();
+        if (roomId) this.authorityTopic = `room:${roomId}`;
+      }
+      if (this.authorityVNext.hasStoredState()) {
         await this.restoreVNextAuthority({ reconcileAlarm: false });
         this.authorityVNext.markAlarmMetric(alarmInfo ?? {});
-        if (this.authorityVNext.getCutoverState() === "active") {
-          const executed = await this.authorityVNext.executeDueDeadline(Date.now());
-          if (executed?.outcome) this.invalidateVNextSnapshotCaches(executed.outcome);
-          if (executed?.receipt) this.broadcastVNextDurableAck(executed.receipt);
-          if (executed?.outcome) this.sendVNextOutcome(executed.outcome.forceCheckpoint ?? "deadline", executed.outcome);
-        }
-        await this.reconcileVNextAlarm();
-        return;
-      } catch (error) {
-        this.authorityVNext.resetAfterFailedTransition();
-        const permanent = /no such (table|column)|schema|不兼容/i.test(error instanceof Error ? error.message : String(error));
-        const retryCount = alarmInfo?.retryCount ?? 0;
-        console.error(JSON.stringify({ event: "authority_vnext_alarm_failed", authorityVersion: 2, retryCount, permanent, ...getErrorLogDetails(error) }));
-        if (!permanent && retryCount < 5) throw error;
-        return;
       }
-    }
-    try {
-      await this.state.storage.deleteAlarm();
+      const candidates = await this.getAutoLeaveCandidates();
+      const now = Date.now();
+      const deadlineAt = this.authorityVNext.getDeadline()?.runAtMs ?? Infinity;
+      const gameDeadlineFirst = deadlineAt <= now && deadlineAt <= Math.min(...candidates.values());
+      if (gameDeadlineFirst) await this.executeDueGameDeadline(now);
+
+      const nextGameDeadline = this.authorityVNext.getDeadline()?.runAtMs ?? Infinity;
+      // Keep departures after a gameplay deadline out of the earlier batch.
+      const cutoff = Math.min(now, nextGameDeadline - 1);
+      if (Array.from(candidates.values()).some((runAt) => runAt <= cutoff)) {
+        await this.executeDueAutoLeave(cutoff, now);
+      }
+      if (!gameDeadlineFirst) await this.executeDueGameDeadline(now);
+      await this.reconcileVNextAlarm();
     } catch (error) {
-      logAuxiliaryFailure("room_runtime_v3_orphan_alarm_cleanup_failed", error);
+      this.authorityVNext.resetAfterFailedTransition();
+      const permanent = ROOM_ALARM_PERMANENT_ERROR.test(String(error));
+      const retryCount = alarmInfo?.retryCount ?? 0;
+      console.error(JSON.stringify({ event: "authority_vnext_alarm_failed", authorityVersion: 2, retryCount, permanent, ...getErrorLogDetails(error) }));
+      if (!permanent && retryCount < 5) throw error;
+      this.presenceAlarmCircuitOpen = true;
     }
+  }
+
+  private async executeDueGameDeadline(now: number) {
+    if (this.authorityVNext.getCutoverState() !== "active") return;
+    const executed = await this.authorityVNext.executeDueDeadline(now);
+    if (executed?.outcome) this.invalidateVNextSnapshotCaches(executed.outcome);
+    if (executed?.receipt) this.broadcastVNextDurableAck(executed.receipt);
+    if (executed?.outcome) this.sendVNextOutcome(executed.outcome.forceCheckpoint ?? "deadline", executed.outcome);
+  }
+
+  private async executeDueAutoLeave(cutoff: number, now: number) {
+    const roomId = this.getAuthorityRoomId();
+    if (!roomId) return;
+    const selectDue = (room: Room) => new Set(Array.from(this.connectionPresence.getAutoLeaveCandidates(room))
+      .filter(([, runAt]) => runAt <= cutoff)
+      .map(([playerId]) => playerId));
+    const authorityRoom = this.getAuthorityPresenceRoom();
+    if (authorityRoom !== undefined) {
+      if (!authorityRoom) return;
+      const outcome = this.authorityVNext.autoLeaveDisconnectedMembers(selectDue(authorityRoom), now);
+      if (!outcome) return;
+      const trigger = outcome.forceCheckpoint === "projection" ? "projection" : "auto-leave";
+      const receipt = await this.authorityVNext.forceCheckpoint(trigger);
+      this.invalidateVNextSnapshotCaches(outcome);
+      if (receipt) this.broadcastVNextDurableAck(receipt);
+      this.sendVNextOutcome("autoLeaveDisconnectedMembers", outcome);
+      if (outcome.forceCheckpoint === "projection") this.state.waitUntil(this.flushAuthorityProjections());
+      return;
+    }
+    const result = await runWithGameDatabase(this.env, () => gameService.autoLeaveDisconnectedLobbyMembers(roomId, selectDue));
+    this.presenceRoom = result.room;
+    if (!result.changed || !result.room) return;
+    await this.broadcastChangeMessage({
+      type: "change",
+      name: "autoLeaveDisconnectedMembers",
+      topic: `room:${roomId}`,
+      version: this.runtime.bumpVersion(roomId).stateVersion,
+      deltas: [{ scope: "room", type: "room_updated", room: result.room }],
+    });
   }
 
   private trimOldestEntries<K, V>(cache: Map<K, V>, maxEntries: number) {
@@ -5003,8 +5124,8 @@ export class RoomDurableObjectV3 {
     await this.ensureAuthority(topic);
     if (this.authorityVNext.hasStoredState()) {
       await this.restoreVNextAuthority({ reconcileAlarm: false });
-      if (reconcileAlarm) await this.reconcileVNextAlarm();
     }
+    if (reconcileAlarm) await this.reconcileVNextAlarm();
     this.deadlineReconcileRequired = false;
     this.deadlineReconciledTopic = topic;
     console.info(JSON.stringify({
@@ -5332,6 +5453,7 @@ export class RoomDurableObjectV3 {
 
   private async broadcastChangeMessage(message: BroadcastMessage) {
     const version = message.version ?? this.runtime.bumpVersion(await this.ensureAuthority(message.topic)).stateVersion;
+    if (message.topic === this.authorityTopic) this.recordPresenceRoster(message.deltas ?? (message.delta ? [message.delta] : []));
     this.broadcast(JSON.stringify(toClientBroadcastMessage(message, version)));
   }
 

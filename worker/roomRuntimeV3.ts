@@ -103,6 +103,12 @@ export class RoomRuntimeV3Storage {
     this.roomId = roomId;
   }
 
+  getRoomId(): string | null {
+    return this.roomId ?? this.storage.sql
+      .exec<{ room_id: string }>("SELECT room_id FROM room_runtime_meta WHERE id=1")
+      .toArray()[0]?.room_id ?? null;
+  }
+
   isRetiredGeneration() {
     const current = this.storage.sql
       .exec<{ runtime_generation: number }>(

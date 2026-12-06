@@ -94,6 +94,7 @@ type CheckpointTrigger =
   | "attachment-budget"
   | "connection-close"
   | "phase-boundary"
+  | "auto-leave"
   | "deadline"
   | "game-end"
   | "projection"
@@ -1807,31 +1808,54 @@ export class RoomAuthorityVNext {
 
   private leaveRoom(action: VNextPendingMutation, targetPlayerId: string): VNextMutationOutcome {
     const aggregate = this.requireActiveOrEnded();
-    let teamDeadlineChanged = false;
     if (!targetPlayerId) throw new TerminalMutationError("目标玩家无效。");
     if (action.name === "kickPlayerFromRoom" && aggregate.room?.hostPlayerId !== action.actorId) throw new TerminalMutationError("只有房主可以移出玩家。");
-    aggregate.players = aggregate.players.filter((player) => player.id !== targetPlayerId);
+    return this.removeRoomMembers(aggregate, new Set([targetPlayerId]), action.serverReceivedAtMs);
+  }
+
+  autoLeaveDisconnectedMembers(playerIds: ReadonlySet<string>, now: number): VNextMutationOutcome | null {
+    const aggregate = this.requireActiveOrEnded();
+    const room = aggregate.room;
+    if (!room) return null;
+    const removable = new Set(aggregate.players
+      .filter(({ id }) => playerIds.has(id) && id !== room.hostPlayerId && id !== room.currentPresenterPlayerId)
+      .map(({ id }) => id));
+    if (!removable.size) return null;
+    const outcome = this.removeRoomMembers(aggregate, removable, now);
+    aggregate.publicStateVersion += 1;
+    this.markDirty();
+    return outcome;
+  }
+
+  private removeRoomMembers(aggregate: VNextAggregate, playerIds: ReadonlySet<string>, now: number): VNextMutationOutcome {
+    let teamDeadlineChanged = false;
+    aggregate.players = aggregate.players.filter((player) => !playerIds.has(player.id));
     if (aggregate.room) {
       aggregate.room.players = aggregate.players;
-      if (aggregate.room.teamAssignments) delete aggregate.room.teamAssignments[targetPlayerId];
+      if (aggregate.room.teamAssignments) {
+        for (const playerId of playerIds) delete aggregate.room.teamAssignments[playerId];
+      }
       if (!aggregate.players.length) {
         aggregate.room = undefined;
         aggregate.dissolved = true;
         aggregate.cutoverState = "ended";
         aggregate.deadline = null;
-      } else if (aggregate.room.hostPlayerId === targetPlayerId) {
+      } else if (playerIds.has(aggregate.room.hostPlayerId)) {
         aggregate.room.hostPlayerId = aggregate.players[0].id;
         aggregate.players.forEach((player) => { player.isHost = player.id === aggregate.room!.hostPlayerId; });
       }
     }
     const state = aggregate.gameSession?.teamBattleState;
-    if (state) {
-      state.teams.red = state.teams.red.filter((id) => id !== targetPlayerId);
-      state.teams.blue = state.teams.blue.filter((id) => id !== targetPlayerId);
-      delete state.revealVotes[targetPlayerId];
-      delete state.guessVotes[targetPlayerId];
+    const removedTeamMember = state && [...state.teams.red, ...state.teams.blue].some((playerId) => playerIds.has(playerId));
+    if (state && removedTeamMember) {
+      state.teams.red = state.teams.red.filter((id) => !playerIds.has(id));
+      state.teams.blue = state.teams.blue.filter((id) => !playerIds.has(id));
+      for (const playerId of playerIds) {
+        delete state.revealVotes[playerId];
+        delete state.guessVotes[playerId];
+        if (state.teamMemberNames) delete state.teamMemberNames[playerId];
+      }
       pruneUnusedTeamGuessProposals(state);
-      if (state.teamMemberNames) delete state.teamMemberNames[targetPlayerId];
       if (
         state.phase !== "TURN_RESULT" &&
         !getTeamMembers(state, state.activeTeam).length &&
@@ -1843,14 +1867,14 @@ export class RoomAuthorityVNext {
         state.guessProposals = [];
         state.pendingGuess = null;
         if (state.phase === "REVEAL_VOTE" || state.phase === "GUESS_VOTE") {
-          this.startTeamVoteDeadline(state, state.phase, action.serverReceivedAtMs);
+          this.startTeamVoteDeadline(state, state.phase, now);
           teamDeadlineChanged = true;
         } else if (state.phase === "JUDGING" && aggregate.gameSession) {
           const blockCount = normalizeRevealBlockCount(state.revealBlockCount);
           const nextPhase = selectableTeamBlocks(aggregate.gameSession, state, blockCount).length === 0
             ? "GUESS_VOTE"
             : "REVEAL_VOTE";
-          this.startTeamVoteDeadline(state, nextPhase, action.serverReceivedAtMs);
+          this.startTeamVoteDeadline(state, nextPhase, now);
           teamDeadlineChanged = true;
         } else if (state.phase === "PRESENTER_BLOCK") {
           state.voteDeadlineAt = null;
@@ -1871,14 +1895,17 @@ export class RoomAuthorityVNext {
         teamDeadlineChanged = true;
       }
       if (!teamDeadlineChanged && (state.phase === "REVEAL_VOTE" || state.phase === "GUESS_VOTE")) {
-        teamDeadlineChanged = this.shortenTeamVoteDeadlineIfComplete(state, action.serverReceivedAtMs);
+        teamDeadlineChanged = this.shortenTeamVoteDeadlineIfComplete(state, now);
       }
     }
-    const delta: RealtimeDelta = aggregate.room ? { scope: "room", type: "room_updated", room: clone(aggregate.room) } : { scope: "room", type: "room_dissolved", roomId: aggregate.roomId };
+    const publicDeltas: RealtimeDelta[] = [aggregate.room ? { scope: "room", type: "room_updated", room: clone(aggregate.room) } : { scope: "room", type: "room_dissolved", roomId: aggregate.roomId }];
+    if (removedTeamMember && aggregate.gameSession && aggregate.room?.status === "PLAYING") {
+      publicDeltas.push({ scope: "game", type: "game_session_updated", gameSession: clone(aggregate.gameSession) });
+    }
     return {
       data: aggregate.room ? clone(aggregate.room) : null,
       provisional: true,
-      publicDeltas: [delta],
+      publicDeltas,
       presenterDeltas: [],
       playerDeltas: [],
       ...(aggregate.dissolved
