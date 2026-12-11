@@ -15,6 +15,7 @@ const EXTREME_PLAYERS = 49;
 const EXTREME_SPECTATORS = 50;
 const REGULAR_SPECTATORS = 2;
 const REQUEST_TIMEOUT_MS = 20_000;
+const ROTATED_REGION = { vertices: [[0, 0.2], [0.15, 0.05], [0.4, 0.3], [0.2, 0.5], [0, 0.3]] };
 
 function percentile(values, quantile) {
   if (!values.length) return 0;
@@ -343,6 +344,7 @@ async function setupRoom(worker, metrics, roomIndex) {
     presenterPlayerId: hostId,
     questionSetId: questionSet.id,
     gameMode: "ROUND_REVEAL",
+    personalRevealMode: roomIndex === 0 ? "FREE_RECT" : "GRID",
     maxRevealRounds: 3,
     roundSeconds: 45,
     roundScores: [5, 3, 1],
@@ -368,9 +370,25 @@ async function connectRoom(worker, metrics, context, reconnect = false) {
 
 async function openAndAnswer(context) {
   const host = context.clients.get(context.hostId);
-  const confirmPayload = { gameSessionId: context.gameId, presenterPlayerId: context.hostId, selectedBlocks: [0], revealBlockCount: 45 };
   context.hostSeq += 1;
-  await host.action("confirmRevealBlocks", [confirmPayload], envelope(context.hostId, context.hostSeq, context.gameId, 0, "confirmRevealBlocks", confirmPayload));
+  const basePayload = { gameSessionId: context.gameId, presenterPlayerId: context.hostId };
+  if (context.gameSession.personalRevealState.mode === "FREE_RECT") {
+    const payload = { ...basePayload, regions: [ROTATED_REGION] };
+    const mutation = envelope(context.hostId, context.hostSeq, context.gameId, 0, "confirmRevealRegions", payload);
+    const expected = [{ id: `${mutation.actionId}:0`, ...ROTATED_REGION }];
+    const deliveries = [...context.clients.values()].map(async (client) => {
+      const change = await client.waitFor((message) => message.type === "change" &&
+        message.deltas?.some((delta) => delta.type === "game_session_updated" && delta.gameSession.personalRevealState?.regions?.length));
+      const delta = change.deltas.find((delta) => delta.type === "game_session_updated");
+      assert.deepEqual(delta.gameSession.personalRevealState.regions, expected);
+    });
+    const open = host.action("confirmRevealRegions", [payload], mutation);
+    await Promise.all([open, ...deliveries]);
+    context.committedRegions = expected;
+  } else {
+    const payload = { ...basePayload, selectedBlocks: [0], revealBlockCount: 45 };
+    await host.action("confirmRevealBlocks", [payload], envelope(context.hostId, context.hostSeq, context.gameId, 0, "confirmRevealBlocks", payload));
+  }
   await Promise.all(context.players.map(async (playerId) => {
     const client = context.clients.get(playerId);
     const payload = { gameSessionId: context.gameId, playerId, answerText: `runtime-answer-${context.room.id}-${playerId}` };
@@ -551,11 +569,15 @@ async function main() {
     await Promise.all(contexts.map((context) => replayAnswers(metrics, context)));
 
     const extreme = contexts[0];
+    assert.ok(extreme.committedRegions, "the 50-player room must exercise rotated reveal");
     await Promise.all(extreme.players.map(async (playerId) => {
       extreme.clients.get(playerId).close();
     }));
     await new Promise((resolveWait) => setTimeout(resolveWait, 250));
     await Promise.all(extreme.players.map((playerId) => extreme.clients.get(playerId).connect(true)));
+    const reconnected = extreme.clients.get(extreme.players[0]);
+    const resumed = await reconnected.snapshot("getGameBootstrapSnapshot", extreme.gameId);
+    assert.deepEqual(resumed.gameSession.personalRevealState.regions, extreme.committedRegions);
 
     await snapshotStorm(contexts);
     for (const context of contexts) {

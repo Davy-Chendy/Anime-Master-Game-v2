@@ -25,7 +25,7 @@ import type {
   RoundSnapshot,
   Room,
   RoomVisibility,
-  RevealRect,
+  RevealShape,
   TeamBattleGuessVote,
 } from "@/types/game";
 
@@ -253,7 +253,7 @@ export const confirmRevealBlocks = (params: {
 export const confirmRevealRegions = (params: {
   gameSessionId: string;
   presenterPlayerId: string;
-  regions: RevealRect[];
+  regions: RevealShape[];
 }) => rpc<GameSession & { roundSnapshot?: RoundSnapshot }>("confirmRevealRegions", params);
 
 export const getAnswersForQuestionRound = (params: {

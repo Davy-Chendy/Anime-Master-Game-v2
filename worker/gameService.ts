@@ -5,10 +5,9 @@ import {
   createPersonalRevealState,
   normalizePersonalRevealMode,
   normalizePersonalRevealState,
-  normalizeRevealRect,
-  revealRectsAddVisibleArea,
-  revealRectsCoverImage,
+  normalizeRevealShape,
 } from "../src/lib/freeRevealGeometry";
+import { getRevealCoverageChange } from "./freeRevealCoverage";
 import {
   DEFAULT_TEAM_BATTLE_GUESS_VOTE_SECONDS,
   DEFAULT_TEAM_BATTLE_REVEAL_VOTE_SECONDS,
@@ -53,7 +52,7 @@ import type {
   PlayerRole,
   PlayerScore,
   PersonalRevealMode,
-  RevealRect,
+  RevealShape,
   RevealRegion,
   Question,
   QuestionResult,
@@ -3645,7 +3644,7 @@ export async function confirmRevealBlocks(params: {
 export async function confirmRevealRegions(params: {
   gameSessionId: string;
   presenterPlayerId: string;
-  regions: RevealRect[];
+  regions: RevealShape[];
 }) {
   assertD1Env();
   const { data: currentGameSession, error: currentError } = await d1
@@ -3672,20 +3671,20 @@ export async function confirmRevealRegions(params: {
   if (allGuessersCorrect) return revealQuestionForReview(currentGameSession);
   if (!Array.isArray(params.regions) || params.regions.length < 1) throw new Error("请先框选区域。");
   if (params.regions.length > MAX_FREE_REVEAL_REGIONS_PER_ROUND) throw new Error("每轮最多 16 个区域。");
-  const normalized = params.regions.map(normalizeRevealRect);
-  if (normalized.some((region) => region == null)) throw new Error("区域无效，请重新选择。");
-  const additions = normalized as RevealRect[];
+  const additions = params.regions.map(normalizeRevealShape);
+  if (additions.some((shape) => shape == null)) throw new Error("区域无效，请重新选择。");
   if (currentState.regions.length + additions.length > MAX_FREE_REVEAL_REGIONS_PER_ROUND * currentGameSession.max_reveal_rounds) {
     throw new Error("本题区域数量已达到上限。");
   }
-  if (!revealRectsAddVisibleArea(currentState.regions, additions)) throw new Error("请选择未揭露的区域。");
+  const coverage = getRevealCoverageChange(currentState.regions, additions);
+  if (!coverage.addsVisibleArea) throw new Error("请选择未揭露的区域。");
 
   const committed = additions.map((region, index) => ({
     id: `legacy:${crypto.randomUUID()}:${index}`,
     ...region,
   } satisfies RevealRegion));
   const nextRegions = [...currentState.regions, ...committed];
-  const nextState = { ...currentState, regions: nextRegions, fullyRevealed: revealRectsCoverImage(nextRegions) };
+  const nextState = { ...currentState, regions: nextRegions, fullyRevealed: coverage.fullyRevealed };
   const { data: updatedGameSession, error } = await d1
     .from("game_sessions")
     .update({ personal_reveal_state: nextState, round_started_at: new Date().toISOString() })

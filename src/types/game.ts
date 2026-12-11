@@ -32,7 +32,11 @@ export type RevealRect = {
   height: number;
 };
 
-export type RevealRegion = RevealRect & {
+export type RevealPoint = [x: number, y: number];
+export type RevealShape = RevealRect | { vertices: RevealPoint[] };
+export type RevealDraft = RevealRect & { rotation?: number };
+
+export type RevealRegion = RevealShape & {
   id: string;
 };
 

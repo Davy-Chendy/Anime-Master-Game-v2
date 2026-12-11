@@ -11,7 +11,6 @@ import type {
   Question,
   QuestionResult,
   QuestionSet,
-  RevealRect,
   RevealRegion,
   RealtimeDelta,
   Room,
@@ -32,10 +31,9 @@ import {
 import {
   createPersonalRevealState,
   normalizePersonalRevealState,
-  normalizeRevealRect,
-  revealRectsAddVisibleArea,
-  revealRectsCoverImage,
+  normalizeRevealShape,
 } from "../src/lib/freeRevealGeometry";
+import { getRevealCoverageChange } from "./freeRevealCoverage";
 import {
   decodeQuestionSetManifest,
   encodeDbQuestionSetManifest,
@@ -991,17 +989,17 @@ export class RoomAuthorityVNext {
     const raw = Array.isArray(action.payload.regions) ? action.payload.regions : [];
     if (raw.length < 1) throw new TerminalMutationError("请先框选区域。");
     if (raw.length > MAX_FREE_REVEAL_REGIONS_PER_ROUND) throw new TerminalMutationError("每轮最多 16 个区域。");
-    const normalized = raw.map(normalizeRevealRect);
-    if (normalized.some((rect) => rect == null)) throw new TerminalMutationError("区域无效，请重新选择。");
-    const additions = normalized as RevealRect[];
+    const additions = raw.map(normalizeRevealShape);
+    if (additions.some((shape) => shape == null)) throw new TerminalMutationError("区域无效，请重新选择。");
     const state = this.getRevealState(session);
     if (state.regions.length + additions.length > MAX_FREE_REVEAL_REGIONS_PER_ROUND * session.maxRevealRounds) {
       throw new TerminalMutationError("本题区域数量已达到上限。");
     }
-    if (!revealRectsAddVisibleArea(state.regions, additions)) throw new TerminalMutationError("请选择未揭露的区域。");
-    const committed = additions.map((rect, index) => ({ id: `${action.actionId}:${index}`, ...rect } satisfies RevealRegion));
+    const coverage = getRevealCoverageChange(state.regions, additions);
+    if (!coverage.addsVisibleArea) throw new TerminalMutationError("请选择未揭露的区域。");
+    const committed = additions.map((shape, index) => ({ id: `${action.actionId}:${index}`, ...shape } satisfies RevealRegion));
     state.regions = [...state.regions, ...committed];
-    state.fullyRevealed = revealRectsCoverImage(state.regions);
+    state.fullyRevealed = coverage.fullyRevealed;
     session.personalRevealState = state;
     session.roundStartedAt = nowIso(action.serverReceivedAtMs);
     session.roundEndedEarlyAt = null;

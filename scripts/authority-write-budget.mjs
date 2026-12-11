@@ -49,6 +49,35 @@ const autoLeaveBudget = {
   staggeredBatchesWith50SpectatorsPerDay: (autoLeaveCandidatesPerGame + 50) * 60,
 };
 
+const freeRevealRounds = 3;
+const freeRevealRegionsPerRound = 16;
+const freeRevealConfirmationsPerGame = questions * freeRevealRounds;
+function maxFreeRevealStateBytes(regionCount) {
+  // Use the maximum coordinate width even at clipped vertices, where some
+  // coordinates are 0 or 1. The UUID plus the region index bounds the ID size.
+  const largestRegion = {
+    id: "00000000-0000-0000-0000-000000000000:15",
+    vertices: Array.from({ length: 8 }, () => [0.1234, 0.5678]),
+  };
+  return Buffer.byteLength(JSON.stringify({
+    version: 1,
+    mode: "FREE_RECT",
+    regions: Array.from({ length: regionCount }, () => largestRegion),
+    fullyRevealed: false,
+  }));
+}
+const freeRevealBudget = {
+  confirmationsPerGame: freeRevealConfirmationsPerGame,
+  phaseBroadcastsPerGame: freeRevealConfirmationsPerGame,
+  confirmationsPerDayAt60Games: freeRevealConfirmationsPerGame * 60,
+  extraConfirmationsFromRotation: 0,
+  extraD1RowsFromRotation: 0,
+  extraAlarmsFromRotation: 0,
+  maxRegionStateBytesAt160Regions: maxFreeRevealStateBytes(160),
+  maxRegionStateBytesAt3Rounds: maxFreeRevealStateBytes(freeRevealRounds * freeRevealRegionsPerRound),
+};
+assert.ok(freeRevealBudget.maxRegionStateBytesAt160Regions < 32 * 1024);
+
 // TEAM_BATTLE timer example used by the rules/budget review: one question,
 // six active team members, presenter block selection disabled by default, ten
 // reveal phases and ten guess phases. Enabling the advanced option adds one
@@ -193,6 +222,9 @@ if (players === 50 && questions === 30) {
     perDayMutationsAt60GamesAtMost: 18_000,
     perDayCheckpointRowsAt60GamesAtMost: 18_000,
   });
+  assert.equal(freeRevealBudget.confirmationsPerGame, 90);
+  assert.equal(freeRevealBudget.phaseBroadcastsPerGame, 90);
+  assert.equal(freeRevealBudget.confirmationsPerDayAt60Games, 5_400);
   assert.equal(
     teamExampleVoteMutations
       + teamExample.presenterBlockMutations
@@ -218,6 +250,7 @@ console.log(JSON.stringify({
     finalProjectionRows: vnextProjectionRows,
     estimatedRowsWritten: vnextRows,
     autoLeaveBudget,
+    freeRevealBudget,
     teamBlockSelectionBudget,
     teamTurnResultBudget,
     teamTimerExample: {

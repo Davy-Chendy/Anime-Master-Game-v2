@@ -134,11 +134,13 @@ Generation 4 不再为新房间写 `players` 表。玩家名单以版本化、�
 
 ## 个人模式自由框选预算（2026-08-23）
 
-自由框选只替换个人模式每轮的揭图意图。拖动、移动、缩放和删除均保留在出题人本地；点击“打开区域”时才通过已有 Room DO WebSocket 发送 1 条 `confirmRevealRegions` mutation。Room DO 一次校验并追加本轮最多 16 个归一化矩形，设置与格子揭露相同的回合 deadline，执行 1 次 phase-boundary checkpoint，并广播同一份游戏会话增量。普通玩家不确认、不补拉、不轮询，因此 50 人在线不会把一次框选提交放大成 50 个入站请求。
+自由框选只替换个人模式每轮的揭图意图。新建、移动、缩放、旋转和删除均保留在出题人本地。点击“打开区域”时才通过已有 Room DO WebSocket 发送 1 条 `confirmRevealRegions` mutation。Room DO 一次校验并追加本轮最多 16 个区域，设置与格子揭露相同的回合 deadline，执行 1 次 phase-boundary checkpoint，并广播同一份游戏会话增量。50 人在线时，入站确认仍为 1 条。
 
-每题区域状态上限为 `16 × maxRevealRounds`，当前设置上限下最多 160 个矩形。坐标量化为四位小数，正常 action ID 下序列化状态约为十余 KiB，仍随既有 active-game JSON、阶段广播和重连 snapshot 传输；测试要求单题矩形状态不超过 32KiB，并继续受 active-game 与 Attachment 既有硬预算约束。草稿不进入 WebSocket Attachment，也不触发 checkpoint。重复 actionId/clientSeq、旧题号和完全落在历史揭露范围内的提交由 Room DO 幂等拒绝，不追加状态或建立额外 Alarm。
+每题区域状态上限为 `16 × maxRevealRounds`，当前设置上限下最多 160 个区域。普通矩形储存四个数字，旋转框储存裁切后的 3～8 个顶点，坐标量化为四位小数。按 UUID action ID、每个区域 8 个顶点且每个坐标均为最长格式估算，16、32、48 个区域的状态分别约为 3.1、6.1、9.2 KB，160 个区域约为 30.5 KB，低于单题 32 KiB 的预算。仍复用既有 active-game JSON、阶段广播和重连 snapshot，并受 active-game 与 Attachment 既有硬预算约束。多边形面积合并只在确认时计算。重复 actionId/clientSeq、旧题号和完全落在历史揭露范围内的提交由 Room DO 幂等处理。
 
 以 50 人 × 30 题、每题 3 轮估算，自由框选与旧格子玩法同为 90 次出题人揭图 mutation、90 次阶段广播、90 次回合 Alarm 和约 90 行 phase-boundary checkpoint；不会新增 D1 热路径读写。每天 60 局相同玩法共 5,400 条入站 WebSocket 消息，按 20:1 折算约 270 个 DO 请求（0.27% 日额度），这些请求原本也存在于格子揭露基线中，属于 payload 形态变化而非新增请求。最终投影仍更新既有 `game_sessions` 行，只多写同一语句中的一个 JSON 列；大厅开关复用既有房间设置行更新。`0027_personal_free_reveal.sql` 不新增索引，因此运行时不增加索引维护路径；migration 仅为既有房间和游戏会话各增加一个有界列，部署时应避开 D1 写入紧张窗口。
+
+旋转框复用上述请求、写入和 Alarm 预算。发布时先更新能读取矩形和多边形的 Worker，再更新前端。已经打开游戏页面的玩家刷新后即可显示旋转区域。
 
 ## 出题人提前结束个人轮次预算（2026-08-23）
 

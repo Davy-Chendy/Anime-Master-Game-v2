@@ -6,7 +6,8 @@ import { createPortal, unstable_batchedUpdates } from "react-dom";
 import { Button } from "@/components/Button";
 import { FreeRevealEditor, FreeRevealMask } from "@/components/FreeRevealEditor";
 import { bindGameSessionRealtimeTopic, ensureRealtimeTopic, subscribeRealtimeTopic, updateGameSessionRealtimeQuestion } from "@/lib/cloudflareClient";
-import { normalizePersonalRevealState } from "@/lib/freeRevealGeometry";
+import { drawRevealedRegionsOnCanvas } from "@/lib/freeRevealCanvas";
+import { getRevealDraftShape, normalizePersonalRevealState } from "@/lib/freeRevealGeometry";
 import { applyConnectionPresenceChanges, CONNECTION_DISCONNECTED_GRACE_MS, isConnectionDisconnected } from "@/lib/connectionPresence";
 import {
   advanceTeamBattleTurn,
@@ -62,7 +63,7 @@ import type {
   QuestionSetCreationMethod,
   QuestionResult,
   RealtimeDelta,
-  RevealRect,
+  RevealDraft,
   RoundSnapshot,
   Room,
   TeamBattleGuessVote,
@@ -1313,26 +1314,6 @@ function drawRevealedBlocksOnCanvas(canvas: HTMLCanvasElement, image: HTMLImageE
   }
 }
 
-function drawRevealedRegionsOnCanvas(canvas: HTMLCanvasElement, image: HTMLImageElement, regions: readonly RevealRect[], fullyRevealed: boolean) {
-  const context = canvas.getContext("2d");
-  if (!context) return;
-  canvas.width = image.naturalWidth;
-  canvas.height = image.naturalHeight;
-  context.fillStyle = "#000";
-  context.fillRect(0, 0, canvas.width, canvas.height);
-  if (fullyRevealed) {
-    context.drawImage(image, 0, 0, canvas.width, canvas.height);
-    return;
-  }
-  for (const region of regions) {
-    const sourceX = region.x * image.naturalWidth;
-    const sourceY = region.y * image.naturalHeight;
-    const sourceWidth = region.width * image.naturalWidth;
-    const sourceHeight = region.height * image.naturalHeight;
-    context.drawImage(image, sourceX, sourceY, sourceWidth, sourceHeight, sourceX, sourceY, sourceWidth, sourceHeight);
-  }
-}
-
 export function ImageRevealGame({
   room,
   playerId,
@@ -1346,7 +1327,7 @@ export function ImageRevealGame({
   const [gameSession, setGameSession] = useState<GameSession | null>(null);
   const [questions, setQuestions] = useState<Question[]>([]);
   const [selectedBlocks, setSelectedBlocks] = useState<number[]>([]);
-  const [draftRevealRegions, setDraftRevealRegions] = useState<RevealRect[]>([]);
+  const [draftRevealRegions, setDraftRevealRegions] = useState<RevealDraft[]>([]);
   const [teamSelectedBlocks, setTeamSelectedBlocks] = useState<number[]>([]);
   const [teamDisabledBlockDraft, setTeamDisabledBlockDraft] = useState<number[]>([]);
   const [answers, setAnswers] = useState<Answer[]>([]);
@@ -2306,12 +2287,10 @@ export function ImageRevealGame({
     ? getQuestionLabelDraftStorageKey(gameSession.id, currentQuestion.id)
     : null;
   const revealedBlocksKey = (gameSession?.revealedBlocks ?? []).join(",");
-  const personalRevealState = normalizePersonalRevealState(gameSession?.personalRevealState);
+  const personalRevealState = useMemo(() => normalizePersonalRevealState(gameSession?.personalRevealState), [gameSession?.personalRevealState]);
   const isFreeRevealMode = gameSession?.gameMode !== "TEAM_BATTLE" && personalRevealState.mode === "FREE_RECT";
   const committedRevealRegions = personalRevealState.regions;
-  const committedRevealRegionsKey = committedRevealRegions
-    .map((region) => `${region.id}:${region.x}:${region.y}:${region.width}:${region.height}`)
-    .join("|");
+  const committedRevealRegionsKey = useMemo(() => JSON.stringify(committedRevealRegions), [committedRevealRegions]);
   const revealGrid = getRevealGridConfig(isPortraitImage);
   const gridColumns = revealGrid.columns;
   const gridRows = revealGrid.rows;
@@ -2331,9 +2310,13 @@ export function ImageRevealGame({
     () => new Set([...(gameSession?.revealedBlocks ?? []), ...selectedBlocks]),
     [gameSession?.revealedBlocks, selectedBlocks],
   );
+  const draftRevealShapes = useMemo(
+    () => draftRevealRegions.map((draft) => getRevealDraftShape(draft, imageAspectRatio)).filter((shape) => shape != null),
+    [draftRevealRegions, imageAspectRatio],
+  );
   const previewRevealRegions = useMemo(
-    () => [...committedRevealRegions, ...draftRevealRegions],
-    [committedRevealRegions, draftRevealRegions],
+    () => [...committedRevealRegions, ...draftRevealShapes],
+    [committedRevealRegions, draftRevealShapes],
   );
 
   useEffect(() => {
@@ -2931,7 +2914,7 @@ export function ImageRevealGame({
   const canConfirmReveal =
     isPresenter &&
     !isTeamBattleMode &&
-    (isFreeRevealMode ? draftRevealRegions.length > 0 : selectedBlocks.length > 0) &&
+    (isFreeRevealMode ? isPresenterImageReady && draftRevealShapes.length > 0 : selectedBlocks.length > 0) &&
     !isConfirmingReveal &&
     !isQuestionReviewing &&
     !areAllGuessersCorrect &&
@@ -3693,7 +3676,7 @@ export function ImageRevealGame({
   }
 
   async function handleConfirmReveal() {
-    if (!gameSession || (isFreeRevealMode ? draftRevealRegions.length === 0 : selectedBlocks.length === 0)) {
+    if (!gameSession || (isFreeRevealMode ? draftRevealShapes.length === 0 : selectedBlocks.length === 0)) {
       return;
     }
 
@@ -3703,7 +3686,7 @@ export function ImageRevealGame({
         const updatedGameSession = await confirmRevealRegions({
           gameSessionId: gameSession.id,
           presenterPlayerId: playerId,
-          regions: draftRevealRegions,
+          regions: draftRevealShapes,
         });
         applyRoundSnapshotFromResult(updatedGameSession) || applyGameSessionDelta(updatedGameSession);
         setDraftRevealRegions([]);
@@ -4754,9 +4737,11 @@ export function ImageRevealGame({
 
         {isPresenter && isFreeRevealMode && !isQuestionReviewing && !imageLoadFailed ? (
           <FreeRevealEditor
+            key={currentQuestion.id}
             committedRegions={committedRevealRegions}
-            disabled={Boolean(gameSession.roundStartedAt) || isQuestionReviewing}
+            disabled={!isPresenterImageReady || isConfirmingReveal || Boolean(gameSession.roundStartedAt) || isQuestionReviewing}
             draftRegions={draftRevealRegions}
+            imageAspectRatio={imageAspectRatio}
             maxRegions={MAX_FREE_REVEAL_REGIONS_PER_ROUND}
             onDraftRegionsChange={setDraftRevealRegions}
             onLimitReached={() => onError("每轮最多 16 个区域")}

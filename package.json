@@ -36,6 +36,7 @@
     "d1:migrate:remote": "wrangler d1 migrations apply anime_master_game --remote"
   },
   "dependencies": {
+    "polygon-clipping": "0.15.7",
     "react": "18.2.0",
     "react-dom": "18.2.0"
   },

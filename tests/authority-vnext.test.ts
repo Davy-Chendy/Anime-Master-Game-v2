@@ -1111,30 +1111,35 @@ test("free reveal commits normalized regions once per round and preserves locked
   const session = authority.getAggregate()!.gameSession!;
   session.personalRevealState = { version: 1, mode: "FREE_RECT", regions: [], fullyRevealed: false };
   const now = Date.now();
+  const rotated = { vertices: [[0.55, 0.7], [0.7, 0.55], [0.85, 0.7], [0.7, 0.85]] };
   const firstAction = envelope("host", 1, "confirmRevealRegions", {
     presenterPlayerId: "host",
-    regions: [{ x: 0.1, y: 0.2, width: 0.25, height: 0.3 }],
+    regions: [{ x: 0.1, y: 0.2, width: 0.25, height: 0.3 }, rotated],
   });
   const opened = authority.handleMutation(host, firstAction, now);
   assert.equal(opened.terminal, undefined);
-  assert.equal(session.personalRevealState?.regions.length, 1);
+  assert.equal(session.personalRevealState?.regions.length, 2);
   assert.equal(session.personalRevealState?.regions[0]?.id, `${firstAction.actionId}:0`);
+  assert.deepEqual(session.personalRevealState?.regions[1], { id: `${firstAction.actionId}:1`, ...rotated });
+  const [broadcast] = opened.publicDeltas;
+  assert.equal(broadcast?.type, "game_session_updated");
+  assert.deepEqual(broadcast.gameSession.personalRevealState, session.personalRevealState);
   assert.equal(session.roundStartedAt, new Date(now).toISOString());
   assert.ok(authority.getDeadline());
 
   const duplicate = authority.handleMutation(host, firstAction, now + 1);
   assert.equal(duplicate.duplicate, true);
-  assert.equal(session.personalRevealState?.regions.length, 1);
+  assert.equal(session.personalRevealState?.regions.length, 2);
 
   session.roundStartedAt = null;
   session.currentRevealRound = 2;
   const redundant = authority.handleMutation(host, envelope("host", 2, "confirmRevealRegions", {
     presenterPlayerId: "host",
-    regions: [{ x: 0.12, y: 0.22, width: 0.1, height: 0.1 }],
+    regions: [{ x: 0.12, y: 0.22, width: 0.1, height: 0.1 }, rotated],
   }), now + 2);
   assert.equal(redundant.terminal, true);
   assert.match(redundant.error ?? "", /未揭露/);
-  assert.equal(session.personalRevealState?.regions.length, 1);
+  assert.equal(session.personalRevealState?.regions.length, 2);
 
   const tooMany = authority.handleMutation(host, envelope("host", 3, "confirmRevealRegions", {
     presenterPlayerId: "host",
@@ -1144,7 +1149,7 @@ test("free reveal commits normalized regions once per round and preserves locked
   assert.match(tooMany.error ?? "", /最多 16/);
 
   const stale = authority.handleMutation(host, {
-    ...envelope("host", 4, "confirmRevealRegions", { presenterPlayerId: "host", regions: [{ x: 0.8, y: 0.8, width: 0.1, height: 0.1 }] }),
+    ...envelope("host", 4, "confirmRevealRegions", { presenterPlayerId: "host", regions: [rotated] }),
     questionIndex: 1,
   }, now + 4);
   assert.equal(stale.terminal, true);
